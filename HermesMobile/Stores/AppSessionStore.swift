@@ -14,6 +14,17 @@ final class AppSessionStore {
     var isBootstrapping = false
     var lastErrorMessage: String?
 
+    /// Called after the relay rejects the refresh token. The tokens are
+    /// already cleared; the device has to pair again.
+    @ObservationIgnored
+    var onSessionInvalidated: (@MainActor () async -> Void)?
+
+    /// The relay rotates the refresh token on every use, so two refreshes
+    /// sent with the same token race and one of them leaves the device with a
+    /// token the relay no longer knows. Concurrent callers share this one.
+    @ObservationIgnored
+    private var inFlightRefresh: Task<String?, Never>?
+
     private let bootstrapService: any SessionBootstrapServiceProtocol
     private let syncCoordinator: any SyncCoordinatorProtocol
     private let secureStore: any SecureStoreProtocol
@@ -88,15 +99,45 @@ final class AppSessionStore {
         await secureStore.retrieve(key: SecureKeys.refreshToken)
     }
 
-    func refreshAccessTokenIfNeeded() async {
-        guard let refreshToken = await currentRefreshToken() else { return }
+    /// Exchanges the refresh token for a new token pair and returns the new
+    /// access token, or nil if there is none. Callers must not retry with
+    /// their old access token on nil: it is the one the relay just refused.
+    func refreshAccessToken() async -> String? {
+        if let inFlightRefresh {
+            return await inFlightRefresh.value
+        }
+
+        let refresh = Task { @MainActor [weak self] () -> String? in
+            guard let self else { return nil }
+            defer { self.inFlightRefresh = nil }
+            return await self.performRefresh()
+        }
+        inFlightRefresh = refresh
+        return await refresh.value
+    }
+
+    private func performRefresh() async -> String? {
+        guard let refreshToken = await currentRefreshToken() else { return nil }
 
         do {
             let tokens = try await bootstrapService.refreshAuth(refreshToken: refreshToken)
             try await persist(tokens: tokens)
+            return tokens.accessToken
+        } catch RelayAPIClient.ClientError.unauthorized {
+            // Retrying a refused refresh token can never succeed, and every
+            // retry is another 401 against the relay.
+            await invalidateSession()
+            return nil
         } catch {
             lastErrorMessage = error.localizedDescription
+            return nil
         }
+    }
+
+    private func invalidateSession() async {
+        await clearSession()
+        lastErrorMessage = "This device's Hermes session has ended. Pair it again to reconnect."
+        await onSessionInvalidated?()
     }
 
     func applyPairedSession(state: AppSessionState, tokens: AuthTokens) async {
@@ -155,11 +196,9 @@ final class AppSessionStore {
     }
 
     private func attemptRefreshAndReload(installationID: UUID) async -> Bool {
-        guard let refreshToken = await currentRefreshToken() else { return false }
+        guard await refreshAccessToken() != nil else { return false }
 
         do {
-            let tokens = try await bootstrapService.refreshAuth(refreshToken: refreshToken)
-            try await persist(tokens: tokens)
             try await loadAndApplySessionState(installationID: installationID)
             return true
         } catch {

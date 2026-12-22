@@ -19,6 +19,11 @@ final class AppContainer {
     private let apiClient: RelayAPIClient?
     private let notificationService: (any NotificationServiceProtocol)?
     private var isInitialized = false
+    private var isInitializing = false
+    /// Set once the first initialize() has run, whether or not it reached the
+    /// relay, so a failed launch shows the app (and Settings) instead of
+    /// holding the splash screen forever.
+    private var hasAttemptedInitialization = false
     private var lastCommandCatalogRefreshAt: Date?
     private var lastKnownHostOnline = false
 
@@ -55,7 +60,7 @@ final class AppContainer {
     }
 
     var shouldShowLaunchSplash: Bool {
-        sessionStore.isBootstrapping || (pairingStore.isPaired && !isInitialized)
+        sessionStore.isBootstrapping || (pairingStore.isPaired && !isInitialized && !hasAttemptedInitialization)
     }
 
     static func makeDefault(
@@ -136,8 +141,7 @@ final class AppContainer {
             hostService = LiveHermesHostService(
                 apiClient: apiClient,
                 accessTokenRefresher: {
-                    await sessionStore.refreshAccessTokenIfNeeded()
-                    return await sessionStore.currentAccessToken()
+                    await sessionStore.refreshAccessToken()
                 }
             )
         }
@@ -152,8 +156,7 @@ final class AppContainer {
                 apiClient: apiClient,
                 accessTokenProvider: { await sessionStore.currentAccessToken() },
                 accessTokenRefresher: {
-                    await sessionStore.refreshAccessTokenIfNeeded()
-                    return await sessionStore.currentAccessToken()
+                    await sessionStore.refreshAccessToken()
                 },
                 allowDemoFallback: allowMockFallbacks && usesMockPairingService
             ),
@@ -169,8 +172,7 @@ final class AppContainer {
             apiClient: apiClient,
             accessTokenProvider: { await sessionStore.currentAccessToken() },
             accessTokenRefresher: {
-                await sessionStore.refreshAccessTokenIfNeeded()
-                return await sessionStore.currentAccessToken()
+                await sessionStore.refreshAccessToken()
             },
             persistence: persistence,
             isPairedProvider: { activePairingStore?.isPaired == true },
@@ -185,8 +187,7 @@ final class AppContainer {
                 apiClient: apiClient,
                 accessTokenProvider: { await sessionStore.currentAccessToken() },
                 accessTokenRefresher: {
-                    await sessionStore.refreshAccessTokenIfNeeded()
-                    return await sessionStore.currentAccessToken()
+                    await sessionStore.refreshAccessToken()
                 }
             )
         }
@@ -233,6 +234,10 @@ final class AppContainer {
             await refreshUnpairedRelayContext()
         }
 
+        sessionStore.onSessionInvalidated = { [weak container] in
+            await container?.pairingStore.clearLocalPairing()
+        }
+
         runtimePairingStore.onPairingChanged = { [weak container] isPaired in
             if isPaired {
                 await container?.handlePairingActivated()
@@ -264,7 +269,12 @@ final class AppContainer {
 
     func initialize() async {
         guard pairingStore.isPaired else { return }
-        guard !isInitialized else { return }
+        guard !isInitialized, !isInitializing else { return }
+        isInitializing = true
+        defer {
+            isInitializing = false
+            hasAttemptedInitialization = true
+        }
         guard await sessionStore.currentAccessToken() != nil else {
             await pairingStore.clearLocalPairing()
             return
@@ -289,6 +299,12 @@ final class AppContainer {
     func handleAppDidBecomeActive() async {
         guard pairingStore.isPaired else { return }
         guard await sessionStore.currentAccessToken() != nil else { return }
+
+        // A launch that could not reach the relay never finished; retry it.
+        if !isInitialized && hasAttemptedInitialization {
+            await initialize()
+            guard isInitialized else { return }
+        }
 
         await permissionsStore.reloadCapabilities()
         await hostStore.refresh()
@@ -332,6 +348,7 @@ final class AppContainer {
 
     private func handlePairingActivated() async {
         isInitialized = false
+        hasAttemptedInitialization = false
         chatStore.reset()
         inboxStore.reset()
         await initialize()
@@ -601,6 +618,7 @@ final class AppContainer {
 
     private func handlePairingRemoved() async {
         isInitialized = false
+        hasAttemptedInitialization = false
         await talkStore.endSessionIfNeeded()
         talkStore.reset()
         sensorUploadService?.stop()

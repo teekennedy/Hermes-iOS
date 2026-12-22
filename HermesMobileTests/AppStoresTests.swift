@@ -97,10 +97,17 @@ struct AppStoresTests {
             )
         }
 
+        var refreshedWith: [String] = []
+        var refreshError: Error?
+
         func refreshAuth(refreshToken: String) async throws -> AuthTokens {
-            AuthTokens(
-                accessToken: "refreshed-access-token",
-                refreshToken: "refreshed-refresh-token",
+            refreshedWith.append(refreshToken)
+            // Suspend so concurrent callers overlap, as they do on the network.
+            try await Task.sleep(for: .milliseconds(50))
+            if let refreshError { throw refreshError }
+            return AuthTokens(
+                accessToken: "refreshed-access-token-\(refreshedWith.count)",
+                refreshToken: "refreshed-refresh-token-\(refreshedWith.count)",
                 expiresAt: .distantFuture
             )
         }
@@ -351,6 +358,78 @@ struct AppStoresTests {
         #expect(bootstrapService.registerCallCount == 1)
         #expect(bootstrapService.lastLoadedAccessToken == "recording-access-token")
         #expect(await secureStore.retrieve(key: "session.accessToken") == "recording-access-token")
+    }
+
+    @MainActor
+    private func makeRefreshTestSessionStore(
+        bootstrapService: RecordingSessionBootstrapService
+    ) async -> (AppSessionStore, MockSecureStore) {
+        let suiteName = "session-refresh-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+
+        let secureStore = MockSecureStore()
+        await secureStore.store(key: "session.accessToken", value: "expired-access-token")
+        await secureStore.store(key: "session.refreshToken", value: "original-refresh-token")
+        let sessionStore = AppSessionStore(
+            bootstrapService: bootstrapService,
+            syncCoordinator: MockSyncCoordinator(),
+            secureStore: secureStore,
+            persistence: UserDefaultsAppPersistenceStore(defaults: defaults),
+            notificationService: MockNotificationService(),
+            environmentProvider: { .production }
+        )
+        return (sessionStore, secureStore)
+    }
+
+    @Test @MainActor
+    func concurrentAccessTokenRefreshesShareOneRelayRefresh() async throws {
+        let bootstrapService = RecordingSessionBootstrapService()
+        let (sessionStore, secureStore) = await makeRefreshTestSessionStore(bootstrapService: bootstrapService)
+
+        async let first = sessionStore.refreshAccessToken()
+        async let second = sessionStore.refreshAccessToken()
+        async let third = sessionStore.refreshAccessToken()
+        let tokens = await [first, second, third]
+
+        #expect(bootstrapService.refreshedWith == ["original-refresh-token"])
+        #expect(tokens == Array(repeating: "refreshed-access-token-1", count: 3))
+        #expect(await secureStore.retrieve(key: "session.refreshToken") == "refreshed-refresh-token-1")
+
+        // The next refresh, once the first has finished, uses the rotated token.
+        _ = await sessionStore.refreshAccessToken()
+        #expect(bootstrapService.refreshedWith == ["original-refresh-token", "refreshed-refresh-token-1"])
+    }
+
+    @Test @MainActor
+    func refusedRefreshTokenClearsSessionAndStopsRetrying() async throws {
+        let bootstrapService = RecordingSessionBootstrapService()
+        bootstrapService.refreshError = RelayAPIClient.ClientError.unauthorized("Invalid refresh token.")
+        let (sessionStore, secureStore) = await makeRefreshTestSessionStore(bootstrapService: bootstrapService)
+        var invalidations = 0
+        sessionStore.onSessionInvalidated = { invalidations += 1 }
+
+        #expect(await sessionStore.refreshAccessToken() == nil)
+        #expect(invalidations == 1)
+        #expect(await secureStore.retrieve(key: "session.accessToken") == nil)
+        #expect(await secureStore.retrieve(key: "session.refreshToken") == nil)
+
+        // With no refresh token left, later callers do not hit the relay again.
+        #expect(await sessionStore.refreshAccessToken() == nil)
+        #expect(bootstrapService.refreshedWith.count == 1)
+    }
+
+    @Test @MainActor
+    func transientRefreshFailureKeepsSession() async throws {
+        let bootstrapService = RecordingSessionBootstrapService()
+        bootstrapService.refreshError = RelayAPIClient.ClientError.requestFailed("Relay unreachable.")
+        let (sessionStore, secureStore) = await makeRefreshTestSessionStore(bootstrapService: bootstrapService)
+        var invalidations = 0
+        sessionStore.onSessionInvalidated = { invalidations += 1 }
+
+        #expect(await sessionStore.refreshAccessToken() == nil)
+        #expect(invalidations == 0)
+        #expect(await secureStore.retrieve(key: "session.refreshToken") == "original-refresh-token")
     }
 
     @Test @MainActor

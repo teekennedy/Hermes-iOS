@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.config import Settings
@@ -72,6 +74,53 @@ def test_device_upsert_token_rotation_and_audit(tmp_path):
         assert auth_session.id == refreshed_session.id
         assert db.scalar(select(AuthSession).where(AuthSession.device_id == device.id)) is not None
         assert db.scalar(select(AuditLog).where(AuditLog.entity_id == device.id)) is not None
+
+
+def test_concurrent_refresh_with_same_token_rotates_once(tmp_path, monkeypatch):
+    settings, database = make_database(tmp_path)
+
+    with database.session() as db:
+        user = ensure_default_user(db, settings)
+        device = upsert_device(
+            db,
+            user=user,
+            platform="ios",
+            installation_id="install-1",
+            device_name="Phone",
+            device_model="iPhone",
+            system_version="26.4",
+            app_version="1.0.0",
+            build_number="1",
+            bundle_id="io.hermesmobile.HermesMobile",
+            environment="development",
+        )
+        _, _, refresh_token = rotate_auth_session(db, settings=settings, user=user, device=device)
+
+    # Run a second refresh with the same token after the first has looked the
+    # session up but before it writes, as two concurrent requests would.
+    import app.services as services
+
+    real_issue_tokens = services.issue_tokens
+    winner = {}
+
+    def interleaved_issue_tokens(settings_arg):
+        monkeypatch.setattr(services, "issue_tokens", real_issue_tokens)
+        with database.session() as other_db:
+            winner["result"] = refresh_auth_session(other_db, settings=settings, refresh_token=refresh_token)
+        return real_issue_tokens(settings_arg)
+
+    monkeypatch.setattr(services, "issue_tokens", interleaved_issue_tokens)
+
+    with database.session() as db:
+        with pytest.raises(HTTPException) as refused:
+            refresh_auth_session(db, settings=settings, refresh_token=refresh_token)
+        assert refused.value.status_code == 401
+
+    # The winner's refresh token is the live one.
+    _, _, winning_refresh_token = winner["result"]
+    with database.session() as db:
+        _, _, next_refresh_token = refresh_auth_session(db, settings=settings, refresh_token=winning_refresh_token)
+        assert next_refresh_token != winning_refresh_token
 
 
 def test_push_registration_and_inbox_state_transition(tmp_path):

@@ -238,9 +238,10 @@ def rotate_auth_session(db: Session, *, settings: Settings, user: User, device: 
 
 
 def refresh_auth_session(db: Session, *, settings: Settings, refresh_token: str) -> tuple[AuthSession, str, str]:
+    presented_hash = hash_token(refresh_token)
     auth_session = db.scalar(
         select(AuthSession).where(
-            AuthSession.refresh_token_hash == hash_token(refresh_token),
+            AuthSession.refresh_token_hash == presented_hash,
             AuthSession.revoked_at.is_(None),
         )
     )
@@ -253,7 +254,33 @@ def refresh_auth_session(db: Session, *, settings: Settings, refresh_token: str)
     if user is None or device is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid auth session.")
 
-    return rotate_auth_session(db, settings=settings, user=user, device=device)
+    # Rotate only if the presented token is still the current one. Two
+    # requests carrying the same token can both pass the lookup above; without
+    # this check both succeed, the later write wins, and the client that keeps
+    # the earlier response holds a refresh token that no longer exists.
+    access_token, new_refresh_token, access_expires_at, refresh_expires_at = issue_tokens(settings)
+    result = db.execute(
+        update(AuthSession)
+        .where(
+            AuthSession.id == auth_session.id,
+            AuthSession.refresh_token_hash == presented_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .values(
+            access_token_hash=hash_token(access_token),
+            refresh_token_hash=hash_token(new_refresh_token),
+            access_expires_at=access_expires_at,
+            refresh_expires_at=refresh_expires_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token.")
+
+    db.commit()
+    db.refresh(auth_session)
+    return auth_session, access_token, new_refresh_token
 
 
 def redeem_pairing_invite(

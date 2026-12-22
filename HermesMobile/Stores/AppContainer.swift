@@ -235,7 +235,11 @@ final class AppContainer {
         }
 
         sessionStore.onSessionInvalidated = { [weak container] in
-            await container?.pairingStore.clearLocalPairing()
+            guard let container else { return }
+            await container.pairingStore.clearLocalPairing()
+            // Set after clearing, which resets it: the Connect screen shows it.
+            container.pairingStore.lastErrorMessage =
+                "This iPhone's Hermes session has ended. Pair it again to reconnect."
         }
 
         runtimePairingStore.onPairingChanged = { [weak container] isPaired in
